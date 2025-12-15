@@ -18,11 +18,22 @@ import tkinter as tk
 from tkinter import ttk
 from dataclasses import dataclass
 from language_packs_extra import EXTRA_LANGUAGE_DATA
+import os
+import re
+import sys
 
 try:
     import pyperclip
 except ImportError:
     pyperclip = None
+
+try:
+    from spylls.hunspell import Dictionary as SpyllsDictionary
+except ImportError:
+    SpyllsDictionary = None
+
+
+DEBUG_SPELLCHECK = False
 
 FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20]
 
@@ -44,6 +55,80 @@ LANGUAGES = {
     for name, data in EXTRA_LANGUAGE_DATA.items()
 }
 
+DICT_FOR_LANG = {
+    "Russian":   "dictionaries/ru_RU/ru_RU",
+    "Ukrainian": "dictionaries/uk_UA/uk_UA",
+    "Bulgarian": "dictionaries/bg_BG/bg_BG",
+    "Serbian":   "dictionaries/sr/sr",
+    "Belarusian":  "dictionaries/be_BY/be_BY",
+    "Macedonian":  "dictionaries/mk_MK/mk_MK",
+    "Mongolian":   "dictionaries/mn_MN/mn_MN",
+}
+def resource_path(rel_path: str) -> str:
+    """Works both in dev and in PyInstaller --onefile builds."""
+    base = getattr(sys, "_MEIPASS", os.path.abspath("."))
+    return os.path.join(base, rel_path)
+
+
+class SpellChecker:
+    def __init__(self, dict_map: dict):
+        self.dict_map = dict_map
+        self._cache = {}  # lang -> spylls dict or None
+        self._load_errors = {}  # lang -> exception string
+        self.word_re = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+    def is_available(self, lang: str) -> bool:
+        if SpyllsDictionary is None:
+            return False
+        if lang not in self.dict_map:
+            return False
+        base_rel = self.dict_map[lang]
+        aff = resource_path(base_rel + ".aff")
+        dic = resource_path(base_rel + ".dic")
+        return os.path.exists(aff) and os.path.exists(dic)
+
+    def _get_dict(self, lang: str):
+        if lang in self._cache:
+            return self._cache[lang]
+
+        self._load_errors.pop(lang, None)
+
+        if not self.is_available(lang):
+            self._cache[lang] = None
+            return None
+
+        base = resource_path(self.dict_map[lang])
+
+        try:
+            d = SpyllsDictionary.from_files(base)   # <-- IMPORTANT
+        except Exception as e:
+            d = None
+            self._load_errors[lang] = repr(e)
+
+        self._cache[lang] = d
+        return d
+
+    def check_text(self, text: str, lang: str):
+        """
+        Returns:
+          - words: list[str]
+          - spans: list[tuple[int,int]] (start,end char offsets in 'text')
+          - ok_flags: list[int] (1 ok, 0 misspelled)
+        """
+        d = self._get_dict(lang)
+        words, spans, ok_flags = [], [], []
+
+        for m in self.word_re.finditer(text):
+            w = m.group(0)
+            words.append(w)
+            spans.append((m.start(), m.end()))
+            if d is None:
+                ok_flags.append(1)  # if unavailable, treat as "ok"
+            else:
+                ok_flags.append(1 if (d.lookup(w) or d.lookup(w.lower())) else 0)
+
+        return words, spans, ok_flags
+
 
 # -------------------------
 # App state (current language)
@@ -52,6 +137,7 @@ current_lang = LANGUAGES["Russian"]
 LATIN_TO_CYR = current_lang.latin_to_cyr
 CYR_TO_LAT = current_lang.cyr_to_lat
 TOKENS = sorted(LATIN_TO_CYR.keys(), key=len, reverse=True)
+spellchecker = SpellChecker(DICT_FOR_LANG)
 
 def translit(text: str) -> str:
     out = []
@@ -76,6 +162,7 @@ def translit(text: str) -> str:
 
 
 # === GUI ===
+
 root = tk.Tk()
 root.title("English ↔ Cyrillic (multi-language)")
 root.geometry("980x600")
@@ -118,6 +205,8 @@ def refresh_output(event=None):
     cyr_txt.delete("1.0", "end")
     cyr_txt.insert("1.0", full_cyr)
     cyr_txt.mark_set("insert", f"1.0+{cyr_offset}c")
+    clear_spell_marks()
+
 
 latin_txt.bind("<KeyRelease>", refresh_output)
 latin_txt.bind("<ButtonRelease-1>", refresh_output)
@@ -134,6 +223,51 @@ def clear_all():
     cyr_txt.delete("1.0", "end")
     latin_txt.focus_set()
 
+
+def update_spell_button():
+    if "spell_btn" not in globals():
+        return
+    if spellchecker.is_available(current_lang.name):
+        spell_btn.state(["!disabled"])
+    else:
+        spell_btn.state(["disabled"])
+
+
+def clear_spell_marks():
+    cyr_txt.tag_remove("misspelled", "1.0", "end")
+
+def do_spellcheck():
+    clear_spell_marks()
+
+    lang = current_lang.name
+    d = spellchecker._get_dict(lang)
+    if DEBUG_SPELLCHECK:
+        print(f"[spell] language={lang!r} available={spellchecker.is_available(lang)} dict_loaded={d is not None}")
+    if d is None:
+        err = spellchecker._load_errors.get(lang)
+        if err and DEBUG_SPELLCHECK:
+            print(f"[spell] dictionary load error: {err}")
+        return
+
+    text = cyr_txt.get("1.0", "end-1c")
+    words, spans, ok_flags = spellchecker.check_text(text, lang)
+
+    miss = [(w, sp) for w, sp, ok in zip(words, spans, ok_flags) if ok == 0]
+    if DEBUG_SPELLCHECK:
+
+        print(f"[spell] words={len(words)} misspelled={len(miss)}")
+        if miss:
+            print("[spell] misspelled words:", ", ".join(w for w, _ in miss))
+
+    tags_added = 0
+    for (start, end), ok in zip(spans, ok_flags):
+        if ok == 0:
+            cyr_txt.tag_add("misspelled", f"1.0+{start}c", f"1.0+{end}c")
+            tags_added += 1
+    if DEBUG_SPELLCHECK:
+
+        print(f"[spell] tags_added={tags_added}")
+
 def insert_pair(cyr):
     lat = CYR_TO_LAT.get(cyr, "")
     latin_txt.insert("insert", lat)
@@ -148,6 +282,9 @@ btns.columnconfigure(0, weight=1)
 
 ttk.Button(btns, text="Copy Cyrillic", command=copy_output).pack(side="left")
 ttk.Button(btns, text="Clear", command=clear_all).pack(side="left", padx=8)
+spell_btn = ttk.Button(btns, text="Check spelling", command=do_spellcheck)
+spell_btn.pack(side="left", padx=(8, 0))
+update_spell_button()   # <-- add this here
 
 # Language dropdown (right side)
 lang_var = tk.StringVar(value=current_lang.name)
@@ -187,7 +324,10 @@ font_slider.pack(side="left")
 size_label = ttk.Label(font_frame, textvariable=current_font_size, width=3)
 size_label.pack(side="left", padx=(6, 0))
 
-
+# Spellcheck styling (Tk doesn't reliably support "thick underline";
+# underline + red is the consistent option)
+#cyr_txt.tag_configure("misspelled", underline=True, foreground="red")
+cyr_txt.tag_configure("misspelled", underline=True, foreground="red", background="#ffe6e6")#debug
 
 # ---- Keypad ----
 keypad = ttk.LabelFrame(frm, text="Keypad")
@@ -240,6 +380,8 @@ def apply_language(event=None):
     keypad.configure(text=f"Keypad ({current_lang.name})")
     rebuild_keypad()
     refresh_output()
+    update_spell_button()
+    clear_spell_marks()
 
 lang_box.bind("<<ComboboxSelected>>", apply_language)
 
